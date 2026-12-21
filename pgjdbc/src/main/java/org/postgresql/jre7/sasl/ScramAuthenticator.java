@@ -140,6 +140,13 @@ public class ScramAuthenticator {
           PSQLState.UNKNOWN_STATE
       );
     }
+    // Each server-first-message derives the salted password again, so refuse a repeat.
+    if (clientFinalProcessor != null) {
+      throw new PSQLException(
+          GT.tr("Backend sent a duplicate SASL server-first-message."),
+          PSQLState.CONNECTION_REJECTED
+      );
+    }
 
     ScramSession.ServerFirstProcessor serverFirstProcessor;
     try {
