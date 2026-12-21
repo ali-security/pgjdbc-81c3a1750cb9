@@ -6,6 +6,8 @@
 package org.postgresql.test.jdbc2;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import org.postgresql.PGProperty;
 import org.postgresql.core.Oid;
@@ -15,6 +17,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -82,5 +85,63 @@ public class NumericTransferTest extends BaseTest4 {
       }
     }
     statement.close();
+  }
+
+  /**
+   * The binary numeric format holds the scale in 14 bits and the weight in a signed short. Values
+   * outside that range used to be sent with the scale or weight truncated to 16 bits, so the server
+   * silently received a different number: 42E+262144 arrived as 42 and 1E-65538 as 0.00. Such a
+   * value must reach the server unchanged, or the server must reject it.
+   */
+  @Test
+  public void sendValueOutsideBinaryRange() throws SQLException {
+    BigDecimal[] values = {
+        new BigDecimal(BigInteger.valueOf(42), -262144),
+        new BigDecimal(BigInteger.valueOf(-42), -262144),
+        new BigDecimal(BigInteger.ONE, -131072),
+        new BigDecimal(BigInteger.ONE, 65538),
+        new BigDecimal(BigInteger.valueOf(42), 65536),
+        new BigDecimal(BigInteger.ONE, 16384),
+    };
+    try (PreparedStatement ps = con.prepareStatement("select ?::numeric")) {
+      for (BigDecimal value : values) {
+        ps.setBigDecimal(1, value);
+        BigDecimal actual;
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          actual = rs.getBigDecimal(1);
+        } catch (SQLException e) {
+          // numeric cannot hold the value, so the server reports a data exception
+          assertNotNull("SQLState for " + value, e.getSQLState());
+          assertEquals("SQLState class for " + value + ": " + e, "22",
+              e.getSQLState().substring(0, 2));
+          continue;
+        }
+        assertEquals("server received " + actual + " instead of " + value, 0,
+            value.compareTo(actual));
+      }
+    }
+  }
+
+  @Test
+  public void sendReceiveLargestBinaryScaleAndWeight() throws SQLException {
+    // Simple mode sends the value as text, e.g. 1E-16383, and older servers reject such exponents
+    assumeNotSimpleQueryMode();
+    BigDecimal[] values = {
+        new BigDecimal(BigInteger.ONE, 16383),
+        new BigDecimal(BigInteger.valueOf(-123456789), 16383),
+        new BigDecimal(BigInteger.ONE, -131071),
+    };
+    try (PreparedStatement ps = con.prepareStatement("select ?::numeric")) {
+      for (BigDecimal value : values) {
+        ps.setBigDecimal(1, value);
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          BigDecimal actual = rs.getBigDecimal(1);
+          assertEquals("server received " + actual + " instead of " + value, 0,
+              value.compareTo(actual));
+        }
+      }
+    }
   }
 }
