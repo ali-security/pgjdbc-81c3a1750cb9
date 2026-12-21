@@ -18,8 +18,8 @@ import org.postgresql.util.PSQLState;
 import org.checkerframework.checker.initialization.qual.UnderInitialization;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
+import java.io.ByteArrayInputStream;
 import java.io.Console;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
@@ -143,19 +143,25 @@ public class LibPQFactory extends WrappedFactory {
         if (sslrootcertfile == null) { // Fall back to default
           sslrootcertfile = defaultdir + "root.crt";
         }
-        FileInputStream fis;
+        byte[] rootCertData;
         try {
-          fis = new FileInputStream(sslrootcertfile); // NOSONAR
+          // The size of the file is limited, so a non-regular or endless file can't hang the driver
+          rootCertData = CertificateFileReader.readFile(sslrootcertfile); // NOSONAR
         } catch (FileNotFoundException ex) {
           throw new PSQLException(
               GT.tr("Could not open SSL root certificate file {0}.", sslrootcertfile),
               PSQLState.CONNECTION_FAILURE, ex);
+        } catch (IOException ioex) {
+          throw new PSQLException(
+              GT.tr("Could not read SSL root certificate file {0}.", sslrootcertfile),
+              PSQLState.CONNECTION_FAILURE, ioex);
         }
         try {
           CertificateFactory cf = CertificateFactory.getInstance("X.509");
           // Certificate[] certs = cf.generateCertificates(fis).toArray(new Certificate[]{}); //Does
           // not work in java 1.4
-          Object[] certs = cf.generateCertificates(fis).toArray(new Certificate[]{});
+          Object[] certs = cf.generateCertificates(new ByteArrayInputStream(rootCertData))
+              .toArray(new Certificate[]{});
           ks.load(null, null);
           for (int i = 0; i < certs.length; i++) {
             ks.setCertificateEntry("cert" + i, (Certificate) certs[i]);
@@ -170,12 +176,6 @@ public class LibPQFactory extends WrappedFactory {
               GT.tr("Loading the SSL root certificate {0} into a TrustManager failed.",
                       sslrootcertfile),
               PSQLState.CONNECTION_FAILURE, gsex);
-        } finally {
-          try {
-            fis.close();
-          } catch (IOException e) {
-            /* ignore */
-          }
         }
         tm = tmf.getTrustManagers();
       }

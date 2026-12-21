@@ -11,10 +11,9 @@ import org.postgresql.util.PSQLState;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
 
-import java.io.FileInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.net.Socket;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
@@ -154,10 +153,10 @@ public class LazyKeyManager implements X509KeyManager {
         return null;
       }
       Collection<? extends Certificate> certs;
-      FileInputStream certfileStream = null;
       try {
-        certfileStream = new FileInputStream(certfile);
-        certs = cf.generateCertificates(certfileStream);
+        // The size of the file is limited, so a non-regular or endless file can't hang the driver
+        byte[] certData = CertificateFileReader.readFile(certfile);
+        certs = cf.generateCertificates(new ByteArrayInputStream(certData));
       } catch (FileNotFoundException ioex) {
         if (!defaultfile) { // It is not an error if there is no file at the default location
           error = new PSQLException(
@@ -165,22 +164,14 @@ public class LazyKeyManager implements X509KeyManager {
               PSQLState.CONNECTION_FAILURE, ioex);
         }
         return null;
+      } catch (IOException ioex) {
+        error = new PSQLException(GT.tr("Could not read SSL certificate file {0}.", certfile),
+            PSQLState.CONNECTION_FAILURE, ioex);
+        return null;
       } catch (CertificateException gsex) {
         error = new PSQLException(GT.tr("Loading the SSL certificate {0} into a KeyManager failed.",
             certfile), PSQLState.CONNECTION_FAILURE, gsex);
         return null;
-      } finally {
-        if (certfileStream != null) {
-          try {
-            certfileStream.close();
-          } catch (IOException ioex) {
-            if (!defaultfile) { // It is not an error if there is no file at the default location
-              error = new PSQLException(
-                  GT.tr("Could not close SSL certificate file {0}.", certfile),
-                  PSQLState.CONNECTION_FAILURE, ioex);
-            }
-          }
-        }
       }
       cert = certs.toArray(new X509Certificate[0]);
     }
@@ -192,17 +183,6 @@ public class LazyKeyManager implements X509KeyManager {
       Principal @Nullable [] issuers) {
     String alias = chooseClientAlias(new String[]{keyType}, issuers, (Socket) null);
     return (alias == null ? new String[]{} : new String[]{alias});
-  }
-
-  private static byte[] readFileFully(String path) throws IOException {
-    RandomAccessFile raf = new RandomAccessFile(path, "r");
-    try {
-      byte[] ret = new byte[(int) raf.length()];
-      raf.readFully(ret);
-      return ret;
-    } finally {
-      raf.close();
-    }
   }
 
   @Override
@@ -218,7 +198,7 @@ public class LazyKeyManager implements X509KeyManager {
 
         byte[] keydata;
         try {
-          keydata = readFileFully(keyfile);
+          keydata = CertificateFileReader.readFile(keyfile);
         } catch (FileNotFoundException ex) {
           if (!defaultfile) {
             // It is not an error if there is no file at the default location

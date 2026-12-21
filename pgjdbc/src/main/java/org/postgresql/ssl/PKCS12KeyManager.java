@@ -12,8 +12,7 @@ import org.postgresql.util.PSQLState;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
 
-import java.io.File;
-import java.io.FileInputStream;
+import java.io.ByteArrayInputStream;
 import java.net.Socket;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
@@ -192,7 +191,9 @@ public class PKCS12KeyManager implements X509KeyManager {
 
       }
 
-      keyStore.load(new FileInputStream(new File(keyfile)), pwdcb.getPassword());
+      // The size of the file is limited, so a non-regular or endless file can't hang the driver
+      byte[] keystoreData = CertificateFileReader.readFile(keyfile);
+      keyStore.load(new ByteArrayInputStream(keystoreData), pwdcb.getPassword());
       keystoreLoaded = true;
     }
   }
