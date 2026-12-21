@@ -78,6 +78,18 @@ public class BaseDataSourceFailoverUrlsTest {
         IllegalArgumentException.class, () -> bds.getUrl());
   }
 
+  @Test
+  public void testServerNameWithSlashOrQuestionMarkRejected() {
+    for (String serverName : new String[] {"evil/otherdb", "evil?sslmode=disable", "a/b?c"}) {
+      BaseDataSource bds = newDS();
+      bds.setDatabaseName("database");
+      bds.setServerNames(new String[] {"localhost", serverName});
+      bds.setPortNumbers(new int[] {5432, 5432});
+      assertThrows("serverName containing '/' or '?' must be rejected: " + serverName,
+          IllegalArgumentException.class, () -> bds.getUrl());
+    }
+  }
+
   private BaseDataSource newDS() {
     return new BaseDataSource() {
       @Override
