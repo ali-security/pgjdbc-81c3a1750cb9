@@ -7,6 +7,8 @@ package org.postgresql.gss;
 
 import static org.postgresql.util.internal.Nullness.castNonNull;
 
+import org.postgresql.util.GT;
+
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.ietf.jgss.GSSContext;
 import org.ietf.jgss.GSSException;
@@ -54,20 +56,29 @@ public class GSSInputStream extends InputStream {
         byte[] encryptedBuffer = new byte[encryptedLength];
         wrapped.read(encryptedBuffer, 0, encryptedLength);
 
+        byte[] unencrypted;
         try {
-          byte[] unencrypted = gssContext.unwrap(encryptedBuffer, 0, encryptedLength, messageProp);
-          this.unencrypted = unencrypted;
-          unencryptedLength = unencrypted.length;
-          unencryptedPos = 0;
-
-          copyLength = Math.min(len, unencrypted.length);
-          System.arraycopy(unencrypted, unencryptedPos, buffer, pos, copyLength);
-          unencryptedLength -= copyLength;
-          unencryptedPos += copyLength;
-
+          unencrypted = gssContext.unwrap(encryptedBuffer, 0, encryptedLength, messageProp);
         } catch (GSSException e) {
           throw new IOException(e);
         }
+        // unwrap does not throw for a replayed, reordered or missing token, or one that is only
+        // signed. It reports them in the MessageProp.
+        if (messageProp.isDuplicateToken() || messageProp.isOldToken()
+            || messageProp.isUnseqToken() || messageProp.isGapToken()) {
+          throw new IOException(GT.tr("Backend sent a GSS packet out of sequence."));
+        }
+        if (!messageProp.getPrivacy()) {
+          throw new IOException(GT.tr("Backend sent a GSS packet that is not encrypted."));
+        }
+        this.unencrypted = unencrypted;
+        unencryptedLength = unencrypted.length;
+        unencryptedPos = 0;
+
+        copyLength = Math.min(len, unencrypted.length);
+        System.arraycopy(unencrypted, unencryptedPos, buffer, pos, copyLength);
+        unencryptedLength -= copyLength;
+        unencryptedPos += copyLength;
         return copyLength;
       }
     }
