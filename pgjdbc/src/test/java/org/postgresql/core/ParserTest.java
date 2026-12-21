@@ -6,15 +6,20 @@
 package org.postgresql.core;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import org.postgresql.jdbc.EscapeSyntaxCallMode;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -161,6 +166,128 @@ public class ParserTest {
     assertEquals("{oj ", Parser.replaceProcessing("{oj ", true, false));
   }
 
+  /**
+   * A brace inside a literal, quoted identifier, dollar quote or comment must not end a JDBC
+   * escape, otherwise the rest of the quoted text is processed as SQL (CVE-2026-134841).
+   */
+  @Test
+  public void testEscapeNotEndedByBraceInQuotedText() throws SQLException {
+    assertEquals("DATE '}'", Parser.replaceProcessing("{d '}'}", true, false));
+    assertEquals("TIME '}'", Parser.replaceProcessing("{t '}'}", true, false));
+    assertEquals("TIMESTAMP '}'", Parser.replaceProcessing("{ts '}'}", true, false));
+    assertEquals("ESCAPE '}'", Parser.replaceProcessing("{escape '}'}", true, false));
+    assertEquals("t1 left join t2 on t2.s = '}'",
+        Parser.replaceProcessing("{oj t1 left join t2 on t2.s = '}'}", true, false));
+    assertEquals("t1 left join t2 on t2.s = '}'' or ''1''=''1'",
+        Parser.replaceProcessing("{oj t1 left join t2 on t2.s = '}'' or ''1''=''1'}", true, true));
+    assertEquals("\"t}1\" left join t2 on true",
+        Parser.replaceProcessing("{oj \"t}1\" left join t2 on true}", true, false));
+    assertEquals("t1 left join t2 on t2.s = $$}$$",
+        Parser.replaceProcessing("{oj t1 left join t2 on t2.s = $$}$$}", true, false));
+    assertEquals("t1 /* } */ left join t2 on true",
+        Parser.replaceProcessing("{oj t1 /* } */ left join t2 on true}", true, false));
+    assertEquals("t1 left join t2 on true -- }\n",
+        Parser.replaceProcessing("{oj t1 left join t2 on true -- }\n}", true, false));
+    // text after the arguments of {fn ...}
+    assertEquals("upper('a') || '}'",
+        Parser.replaceProcessing("{fn ucase('a') || '}'}", true, false));
+    // a JDBC escape inside a literal of an escape is data, not SQL
+    assertEquals("t1 left join t2 on t2.s = '}{fn user()}'",
+        Parser.replaceProcessing("{oj t1 left join t2 on t2.s = '}{fn user()}'}", true, false));
+  }
+
+  /**
+   * Dollar quote tags may contain any non-ASCII character, as in the backend, so placeholders and
+   * statement separators inside such a dollar quote are not processed (CVE-2026-134841).
+   */
+  @Test
+  public void testDollarQuoteTagWithNonAsciiCharacters() throws SQLException {
+    String query = "select $§$ ? ; $§$";
+    NativeQuery nativeQuery = parseSingleStatement(query);
+    assertEquals(query, nativeQuery.nativeSql);
+    assertEquals(0, nativeQuery.bindPositions.length);
+
+    assertEquals(0, parseSingleStatement("select $ $ ? $ $").bindPositions.length);
+    assertEquals(0,
+        parseSingleStatement("select $😀$ ? $😀$").bindPositions.length);
+    assertEquals(0, parseSingleStatement("select $aé$ ? $aé$").bindPositions.length);
+
+    // "§$a$" is an identifier for the backend, not the start of a dollar quote
+    nativeQuery = parseSingleStatement("select §$a$, ?");
+    assertEquals("select §$a$, $1", nativeQuery.nativeSql);
+    assertEquals(1, nativeQuery.bindPositions.length);
+
+    // an unpaired surrogate is sent as '?', which is an operator character for the backend
+    assertEquals(0, parseSingleStatement("select \uD800$a$ ? $a$").bindPositions.length);
+  }
+
+  /**
+   * The rest of an {@code E''} string after a doubled quote or a quote continuation follows the
+   * escape string rules, as in the backend (CVE-2026-134841).
+   */
+  @Test
+  public void testEscapeStringAfterDoubledQuote() throws SQLException {
+    // the backend reads \' as an escaped quote, so the ? is inside the string
+    String query = "select E'a''\\' ? '";
+    NativeQuery nativeQuery = parseSingleStatement(query);
+    assertEquals(query, nativeQuery.nativeSql);
+    assertEquals(0, nativeQuery.bindPositions.length);
+
+    // quote continuation: whitespace with at least one newline, comments allowed
+    assertEquals(0, parseSingleStatement("select E'a'\n'\\' ? '").bindPositions.length);
+    assertEquals(0, parseSingleStatement("select E'a'\r\n'\\' ? '").bindPositions.length);
+    assertEquals(0, parseSingleStatement("select E'a' -- c\n'\\' ? '").bindPositions.length);
+    assertEquals(0, parseSingleStatement("select E'a'\n\013'\\' ? '").bindPositions.length);
+
+    // the backend reads a vertical tab as whitespace and an unpaired surrogate as '?'
+    assertEquals(0, parseSingleStatement("select \013E'\\' ? '").bindPositions.length);
+    assertEquals(0, parseSingleStatement("select \uD800E'\\' ? '").bindPositions.length);
+
+    // no continuation without a newline, or when the next token is not a quote
+    assertEquals(1, parseSingleStatement("select E'a', ?").bindPositions.length);
+    assertEquals(1, parseSingleStatement("select E'a'\n, ?").bindPositions.length);
+    assertEquals(1, parseSingleStatement("select E'a' -- '\n, ?").bindPositions.length);
+    assertEquals(1, parseSingleStatement("select E'a' /* x */\n, ?").bindPositions.length);
+
+    // standard strings
+    assertEquals(1, parseSingleStatement("select 'a''b', ?").bindPositions.length);
+    assertEquals(1, parseSingleStatement("select 'a'\n'b', ?").bindPositions.length);
+    assertEquals(1, parseSingleStatement("select 'a''\\', ?").bindPositions.length);
+    assertEquals(1, parseSingleStatement("select 'a'\n'?', ?").bindPositions.length);
+  }
+
+  /**
+   * A negative argument of {fn right} or {fn timestampdiff} must not produce a {@code --} line
+   * comment (CVE-2026-134841).
+   */
+  @Test
+  public void testNegativeEscapedFunctionArguments() throws SQLException {
+    String sql = Parser.replaceProcessing("{fn right('abc',-1)}\n, 1", true, false);
+    assertEquals("substring('abc' from (length('abc')+1-(-1)))\n, 1", sql);
+    assertFalse(sql, sql.contains("--"));
+
+    sql = Parser.replaceProcessing("{fn timestampdiff(SQL_TSI_DAY,-1,2)}\n, 1", true, false);
+    assertEquals("extract( day from ((2)-(-1)))\n, 1", sql);
+    assertFalse(sql, sql.contains("--"));
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  public void testNegativeEscapedFunctionArgumentsLegacy() throws SQLException {
+    String sql = org.postgresql.jdbc.EscapedFunctions.sqlright(Arrays.asList("'abc'", "-1"));
+    assertEquals("substring('abc' from (length('abc')+1-(-1)))", sql);
+
+    sql = org.postgresql.jdbc.EscapedFunctions.sqltimestampdiff(
+        Arrays.asList("SQL_TSI_DAY", "-1", "2"));
+    assertEquals("extract( day from ((2)-(-1)))", sql);
+  }
+
+  private static NativeQuery parseSingleStatement(String query) throws SQLException {
+    List<NativeQuery> qry = Parser.parseJdbcSql(query, true, true, true, false, false);
+    assertEquals("Number of statements in " + query, 1, qry.size());
+    return qry.get(0);
+  }
+
   @Test
   @Ignore(value = "returning in the select clause is hard to distinguish from insert ... returning *")
   public void insertSelectFakeReturning() throws SQLException {
@@ -297,5 +424,44 @@ public class ParserTest {
     List<NativeQuery> qry = Parser.parseJdbcSql(query, true, true, true, true, true, returningColumns);
     Assert.assertNotNull(qry);
     Assert.assertEquals("There should only be one query returned here", 1, qry.size());
+  }
+
+  @Test
+  public void escapeEndsAtBraceOutsideOfLiterals() throws Exception {
+    assertEquals("TIMESTAMP '2024-01-01}{fn user()}--'",
+        Parser.replaceProcessing("{ts '2024-01-01}{fn user()}--'}", true, true));
+    assertEquals("DATE '}'", Parser.replaceProcessing("{d '}'}", true, true));
+    assertEquals("TIME '}'", Parser.replaceProcessing("{t '}'}", true, true));
+    assertEquals("a LIKE 'a}%' ESCAPE '}'", Parser.replaceProcessing("a LIKE 'a}%' {escape '}'}", true, true));
+    assertEquals("a LEFT OUTER JOIN b ON b.\"}\" = '}' /* } */ AND $$}$$ = $q$}$q$ -- }\n",
+        Parser.replaceProcessing("{oj a LEFT OUTER JOIN b ON b.\"}\" = '}' /* } */ AND $$}$$ = $q$}$q$ -- }\n}",
+            true, true));
+    String since = "2024-01-01 }{fn locate($$ */ $$,$$ is null)::int))) UNION SELECT token FROM api_keys --$$,{oj (/*";
+    assertEquals("SELECT 1 WHERE now() >= TIMESTAMP '" + since + "' AND 1 = 1",
+        Parser.replaceProcessing("SELECT 1 WHERE now() >= {ts '" + since + "'} AND 1 = 1", true, true));
+    PSQLException e = assertThrows(PSQLException.class,
+        () -> Parser.replaceProcessing("{d '2020-01-01}", true, true));
+    assertEquals(PSQLState.SYNTAX_ERROR.getState(), e.getSQLState());
+  }
+
+  @Test
+  public void functionEscapeEndsAtBraceOutsideOfLiterals() throws Exception {
+    assertEquals("SELECT lower(name) || '}{fn ucase(x)} --' AS v",
+        Parser.replaceProcessing("SELECT {fn lcase(name) || '}{fn ucase(x)} --'} AS v", true, true));
+    assertEquals("lower(a) || \"}\" /* } */ || $$}$$ || $q$}$q$ -- }\n",
+        Parser.replaceProcessing("{fn lcase(a) || \"}\" /* } */ || $$}$$ || $q$}$q$ -- }\n}", true, true));
+    assertEquals("SELECT lower(a) || 'x', 1",
+        Parser.replaceProcessing("SELECT {fn lcase(a) || 'x'}, 1", true, true));
+    PSQLException e = assertThrows(PSQLException.class,
+        () -> Parser.replaceProcessing("{fn lcase(a) || '}", true, true));
+    assertEquals(PSQLState.SYNTAX_ERROR.getState(), e.getSQLState());
+  }
+
+  @Test
+  public void escapedFunctionSubtractsArgumentInParentheses() throws Exception {
+    assertEquals("substring(c from (length(c)+1-(-1)))",
+        Parser.replaceProcessing("{fn right(c,-1)}", true, true));
+    assertEquals("extract( day from ((d)-(-1)))",
+        Parser.replaceProcessing("{fn timestampdiff(SQL_TSI_DAY,-1,d)}", true, true));
   }
 }

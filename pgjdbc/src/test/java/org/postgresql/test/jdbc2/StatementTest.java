@@ -227,6 +227,28 @@ public class StatementTest {
     assertEquals("%found", rs.getString(1));
   }
 
+  /**
+   * A brace inside a literal must not end a JDBC escape, and a negative argument of an escaped
+   * function must not become a {@code --} comment (CVE-2026-134841).
+   */
+  @Test
+  public void testEscapeProcessingQuotedBraceAndNegativeArgument() throws SQLException {
+    Statement stmt = con.createStatement();
+    stmt.executeUpdate("insert into test_statement values (1)");
+    ResultSet rs = stmt.executeQuery("select a.i, '}' from {oj test_statement a left outer join"
+        + " test_statement b on (a.i = b.i and '}' <> '{')}");
+    assertTrue(rs.next());
+    assertEquals(1, rs.getInt(1));
+    assertEquals("}", rs.getString(2));
+    assertFalse(rs.next());
+
+    rs = stmt.executeQuery("select {fn right('abcde',-1)}\n, 2");
+    assertTrue(rs.next());
+    assertEquals("", rs.getString(1));
+    assertEquals(2, rs.getInt(2));
+    stmt.close();
+  }
+
   @Test
   public void testPreparedFunction() throws SQLException {
     PreparedStatement pstmt = con.prepareStatement("SELECT {fn concat('a', ?)}");
@@ -1159,5 +1181,16 @@ public class StatementTest {
     } finally {
       TestUtil.closeQuietly(ps);
     }
+  }
+
+  @Test
+  public void rightWithNegativeOrCompoundLength() throws SQLException {
+    Statement stmt = con.createStatement();
+    ResultSet rs = stmt.executeQuery(
+        "select {fn right('abcde',-1)}, {fn right('abcde',1+1)}, 'x\n-1 --'");
+    assertTrue(rs.next());
+    assertEquals("", rs.getString(1));
+    assertEquals("de", rs.getString(2));
+    assertEquals("x\n-1 --", rs.getString(3));
   }
 }
