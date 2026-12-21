@@ -45,7 +45,8 @@ public abstract class QueryExecutorBase implements QueryExecutor {
   private int cancelKey;
   protected final QueryExecutorCloseAction closeAction;
   private @MonotonicNonNull String serverVersion;
-  private int serverVersionNum = 0;
+  // null until it is parsed, since 0 is also the result for a version the parser does not know
+  private @Nullable Integer serverVersionNum;
   private TransactionState transactionState = TransactionState.IDLE;
   private final boolean reWriteBatchedInserts;
   private final boolean columnSanitiserDisabled;
@@ -261,10 +262,12 @@ public abstract class QueryExecutorBase implements QueryExecutor {
 
   @Override
   public int getServerVersionNum() {
-    if (serverVersionNum != 0) {
-      return serverVersionNum;
+    Integer serverVersionNum = this.serverVersionNum;
+    if (serverVersionNum == null) {
+      serverVersionNum = Utils.parseServerVersionStr(getServerVersion());
+      this.serverVersionNum = serverVersionNum;
     }
-    return serverVersionNum = Utils.parseServerVersionStr(getServerVersion());
+    return serverVersionNum;
   }
 
   public void setServerVersion(String serverVersion) {
