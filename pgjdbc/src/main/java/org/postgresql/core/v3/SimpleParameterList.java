@@ -7,6 +7,7 @@
 package org.postgresql.core.v3;
 
 import org.postgresql.core.Oid;
+import org.postgresql.core.PGBindException;
 import org.postgresql.core.PGStream;
 import org.postgresql.core.ParameterList;
 import org.postgresql.core.Utils;
@@ -369,7 +370,28 @@ class SimpleParameterList implements V3ParameterList {
       return;
     }
 
-    pgStream.sendStream(wrapper.getStream(), wrapper.getLength());
+    InputStream stream;
+    try {
+      stream = wrapper.getStream();
+    } catch (IOException e) {
+      // Nothing of the value is written yet, so the whole length has to be padded.
+      sendPadding(pgStream, wrapper.getLength());
+      throw new PGBindException(e);
+    }
+    pgStream.sendStream(stream, wrapper.getLength());
+  }
+
+  /**
+   * Sends the given number of zero bytes, so the message still has the length that was announced.
+   */
+  private static void sendPadding(PGStream pgStream, int length) throws IOException {
+    byte[] zeros = new byte[Math.min(length, 8192)];
+    int remaining = length;
+    while (remaining > 0) {
+      int count = Math.min(remaining, zeros.length);
+      pgStream.send(zeros, count);
+      remaining -= count;
+    }
   }
 
   //

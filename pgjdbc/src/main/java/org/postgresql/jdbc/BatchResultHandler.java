@@ -112,7 +112,7 @@ public class BatchResultHandler extends ResultHandlerBase {
     try {
       return pgStatement.getConnection().getAutoCommit();
     } catch (SQLException e) {
-      assert false : "pgStatement.getConnection().getAutoCommit() should not throw";
+      // The connection is closed when a failed send aborted it, so no progress is durable.
       return false;
     }
   }
