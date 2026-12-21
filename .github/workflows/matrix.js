@@ -4,6 +4,18 @@
 let fs = require('fs');
 let os = require('os');
 let {MatrixBuilder} = require('./matrix_builder');
+// Seal: seeded RNG so the generated matrix is deterministic and every replay of this workflow runs the same legs
+(function () {
+  let s = 0;
+  for (const c of (process.env.RNG_SEED || 'seal-pgjdbc-42.7.1')) s = (Math.imul(s, 31) + c.charCodeAt(0)) >>> 0;
+  Math.random = function () {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+})();
 const matrix = new MatrixBuilder();
 
 // Some of the filter conditions might become unsatisfiable, and by default
@@ -33,6 +45,8 @@ matrix.addAxis({
 });
 
 // We can't yet use EA here, see https://github.com/oracle-actions/setup-java/issues/65
+// Seal: 22 was the EA at release time; it is GA now (jdk.java.net no longer serves it), so it is provisioned
+// by actions/setup-java like the other versions. Gradle 8.5 cannot use today's EA JDKs as test toolchains.
 const eaJava = '22';
 
 // Below versions will be used for testing only
@@ -54,8 +68,7 @@ matrix.addAxis({
   title: x => 'PG ' + x,
   // Strings allow versions like 18-ea
   values: [
-    '8.4',
-    '9.0',
+    // Seal: 8.4 and 9.0 removed - their Docker Hub images are schema-v1 manifests current containerd refuses to pull
     '9.1',
     '9.2',
     '9.3',
@@ -275,10 +288,9 @@ include.forEach(v => {
 
   v.java_distribution = v.java_distribution.value;
   v.java_vendor = v.java_distribution.vendor;
-  if (v.java_distribution === 'oracle') {
-      v.oracle_java_website = v.java_version === eaJava ? 'jdk.java.net' : 'oracle.com';
-  }
-  v.non_ea_java_version = v.java_version === eaJava ? '' : v.java_version;
+  // Seal: oracle-actions/setup-java can no longer fetch these (oracle.com "latest" 17/21 fail checksum after NFTC ended,
+  // jdk.java.net dropped 22), so Oracle JDKs come from actions/setup-java's oracle distribution (archive downloads)
+  v.non_ea_java_version = v.java_version;
   v.replication = v.replication.value;
   v.slow_tests = v.slow_tests.value;
   v.xa = v.xa.value;

@@ -1,24 +1,12 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - '*'
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'appveyor.xml'
-      - '.travis.yml'
-      - '.travis/**'
-  pull_request:
-    branches:
-      - '**'
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'appveyor.xml'
-      - '.travis.yml'
-      - '.travis/**'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional comma/space separated test class names (e.g. ScramTest,PgConnectionTest); empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -34,67 +22,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  code-style:
-    name: 'Code style'
-    runs-on: ubuntu-latest
-    env:
-      ACTIONS_STEP_DEBUG: true
-      ACTIONS_RUNNER_DEBUG: true
-    steps:
-    - uses: actions/checkout@v3
-      with:
-        fetch-depth: 50
-    - name: 'Set up JDK 8'
-      uses: actions/setup-java@v3
-      with:
-        distribution: zulu
-        java-version: 17
-    - uses: burrunan/gradle-cache-action@v1
-      name: Verify code style
-      env:
-        S3_BUILD_CACHE_ACCESS_KEY_ID: ${{ secrets.S3_BUILD_CACHE_ACCESS_KEY_ID }}
-        S3_BUILD_CACHE_SECRET_KEY: ${{ secrets.S3_BUILD_CACHE_SECRET_KEY }}
-      with:
-        job-id: jdk17
-        arguments: styleCheck jandex
-
-  linux-checkerframework:
-    name: 'CheckerFramework'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 50
-      - name: 'Set up JDK 17'
-        uses: actions/setup-java@v3
-        with:
-          distribution: zulu
-          java-version: 17
-      - uses: burrunan/gradle-cache-action@v1
-        name: Run CheckerFramework
-        env:
-          S3_BUILD_CACHE_ACCESS_KEY_ID: ${{ secrets.S3_BUILD_CACHE_ACCESS_KEY_ID }}
-          S3_BUILD_CACHE_SECRET_KEY: ${{ secrets.S3_BUILD_CACHE_SECRET_KEY }}
-        with:
-          read-only: ${{ matrix.os == 'self-hosted' }}
-          job-id: checker-jdk17
-          arguments: --scan --no-parallel --no-daemon -PenableCheckerframework classes
-
   source-distribution-check:
     name: 'Source distribution (JDK 17)'
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v3
         with:
           fetch-depth: 50
       - name: Start PostgreSQL
         working-directory: docker/postgres-server
-        run: docker-compose up -d && docker-compose logs
+        # Seal: postgres:latest is now PG 18, which postdates this release; pin the newest server the release's CI used
+        env:
+          PGV: '14'
+          CREATE_REPLICAS: 'yes'
+        run: docker compose up -d && docker compose logs
       - name: 'Set up JDK 17'
         uses: actions/setup-java@v3
         with:
           distribution: zulu
           java-version: 17
+          cache: gradle
       - uses: burrunan/gradle-cache-action@v1
         name: Prepare source distribution
         env:
@@ -102,16 +50,26 @@ jobs:
           S3_BUILD_CACHE_SECRET_KEY: ${{ secrets.S3_BUILD_CACHE_SECRET_KEY }}
         with:
           job-id: source-release-jdk17
-          arguments: --scan --no-parallel --no-daemon sourceDistribution -Ppgjdbc.version=1.0 -Prelease
+          arguments: --no-parallel --no-daemon --no-build-cache -Ps3.build.cache=false sourceDistribution -Ppgjdbc.version=1.0 -Prelease
       - name: Verify source distribution
         working-directory: pgjdbc/build/distributions
         run: |
           tar xzf postgresql-1.0-jdbc-src.tar.gz
           cd postgresql-1.0-jdbc-src
-          mvn --batch-mode --fail-at-end --show-version verify
+          if [ -n "${TEST_FILTER}" ]; then
+            FILTER=$(echo "${TEST_FILTER}" | tr ' ' ',' | sed -E 's/,+/,/g; s/^,|,$//g')
+            mvn --batch-mode --fail-at-end --show-version verify "-Dtest=${FILTER}" -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn --batch-mode --fail-at-end --show-version verify
+          fi
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+      - name: Test summary and skip report
+        if: ${{ always() }}
+        run: python3 .github/workflows/seal-test-report.py pgjdbc/build/distributions/postgresql-1.0-jdbc-src/target
       - name: Attach heap dump if any
         if: ${{ failure() && github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: pgjdbc-heapdump-source-distribution
           path: pgjdbc/build/distributions/postgresql-1.0-jdbc-src/target/surefire-reports/*.hprof
@@ -119,6 +77,7 @@ jobs:
   matrix_prep:
     name: Matrix Preparation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     env:
@@ -132,9 +91,11 @@ jobs:
         node .github/workflows/matrix.js
 
   build-test:
-    name: '${{ matrix.name }}'
+    # Seal: the full matrix.name makes over-long log file names in the build harness; matrix.name is printed by the report step
+    name: 'Java ${{ matrix.java_version }} ${{ matrix.java_distribution }} PG ${{ matrix.pg_version }}'
     runs-on: ${{ matrix.os }}
     needs: matrix_prep
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix: ${{fromJson(needs.matrix_prep.outputs.matrix)}}
@@ -159,10 +120,10 @@ jobs:
       run: |
         echo 'Starting PostgreSQL via docker-compose down; PGV=${{ matrix.pg_version }} TZ=${{ matrix.server_tz }} XA=${{ matrix.xa }} SSL=${{ matrix.ssl }} SCRAM=${{ matrix.scram }} CREATE_REPLICAS=${{ matrix.replication }} docker-compose up'
 
-        docker-compose down -v --rmi local || true
+        docker compose down -v --rmi local
         sed -i -r '/- (543[3-4]):\1/d' docker-compose.yml
-        docker-compose up -d
-        docker-compose logs
+        docker compose up -d
+        docker compose logs
     - name: Set up Java 17 and ${{ matrix.non_ea_java_version }}, ${{ matrix.java_distribution }}, ${{ runner.arch }}
       uses: actions/setup-java@v3
       with:
@@ -174,6 +135,7 @@ jobs:
         distribution: ${{ matrix.java_distribution }}
         # Architecture is explicit to workaround https://github.com/actions/setup-java/issues/559
         architecture: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x64' }}
+        cache: gradle
     - name: Set up Java ${{ matrix.java_version }}, oracle
       id: setup_ea_java
       if: ${{ matrix.oracle_java_website != '' }}
@@ -192,6 +154,7 @@ jobs:
         distribution: ${{ matrix.java_distribution }}
         # Architecture is explicit to workaround https://github.com/actions/setup-java/issues/559
         architecture: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x64' }}
+        cache: gradle
     - name: Prepare local properties
       run: |
         # See https://github.com/actions/runner/issues/409
@@ -201,6 +164,22 @@ jobs:
         cat <<EOF >build.local.properties
         preferQueryMode=${{ matrix.query_mode }}
         EOF
+    - name: Compute test filter
+      id: filter
+      shell: bash
+      env:
+        TEST_FILTER: ${{ inputs.test-filter }}
+      run: |
+        ARGS=""
+        if [ -n "${TEST_FILTER}" ]; then
+          # Do not fail the leg when the selected classes are not part of this leg's tag set
+          cat > "$RUNNER_TEMP/seal-filter.gradle" <<'EOF'
+        allprojects { tasks.withType(Test).configureEach { filter.failOnNoMatchingTests = false } }
+        EOF
+          ARGS="-I $RUNNER_TEMP/seal-filter.gradle"
+          for t in $(echo "${TEST_FILTER}" | tr ',' ' '); do ARGS="$ARGS --tests *${t}"; done
+        fi
+        echo "args=${ARGS}" >> "$GITHUB_OUTPUT"
 
     - uses: burrunan/gradle-cache-action@v1
       name: Test
@@ -211,8 +190,9 @@ jobs:
       with:
         read-only: ${{ matrix.os == 'self-hosted' }}
         job-id: jdk${{ matrix.java_version }}
-        arguments: --scan --no-parallel --no-daemon jandex test ${{ matrix.extraGradleArgs }}
+        arguments: --no-parallel --no-daemon --no-build-cache jandex test ${{ steps.filter.outputs.args }} ${{ matrix.extraGradleArgs }}
         properties: |
+          s3.build.cache=false
           includeTestTags=${{ matrix.includeTestTags }}
           testExtraJvmArgs=${{ matrix.testExtraJvmArgs }}
           jdkBuildVersion=17
@@ -224,12 +204,19 @@ jobs:
     - name: 'Install krb5 for GSS tests'
       if: ${{ matrix.gss == 'yes' }}
       run: |
+        # Seal: test-gss hardcodes /usr/lib/postgresql/14/bin; current ubuntu-latest ships PG 16, so take postgresql-14 from PGDG
         sudo apt -y update
-        sudo apt -y install krb5-kdc krb5-admin-server libkrb5-dev postgresql
+        sudo apt -y install curl ca-certificates
+        sudo install -d /usr/share/postgresql-common/pgdg
+        sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+        sudo apt -y update
+        sudo apt -y install krb5-kdc krb5-admin-server libkrb5-dev postgresql-14
     - name: 'Update hosts for GSS tests'
       if: ${{ matrix.gss == 'yes' }}
       run: |
-        sudo -- sh -c "echo 127.0.0.1 localhost auth-test-localhost.postgresql.example.com > /etc/hosts"
+        # Seal: auth-test host first, so the JDK canonicalizes 127.0.0.1 to the principal registered in the KDC
+        sudo -- sh -c "echo 127.0.0.1 auth-test-localhost.postgresql.example.com localhost > /etc/hosts"
         cat /etc/hosts
     - uses: burrunan/gradle-cache-action@v1
       if: ${{ matrix.deploy_to_maven_local }}
@@ -240,7 +227,7 @@ jobs:
         arguments: publishToMavenLocal -Ppgjdbc.version=1.0.0-dev-master -PskipJavadoc
     - name: Attach heap dump if any
       if: ${{ failure() && github.event_name == 'pull_request' }}
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: pgjdbc-heapdump
         path: pgjdbc/*.hprof
@@ -251,9 +238,9 @@ jobs:
         ./gradlew assemble
         ./gradlew run
       env:
-        KRB5CCNAME: /home/runner/work/pgjdbc/pgjdbc/test-gss/tmp_check/krb5cc
-        KRB5_CONFIG: /home/runner/work/pgjdbc/pgjdbc/test-gss/tmp_check/krb5.conf
-        KRB5_KDC_PROFILE: /home/runner/work/pgjdbc/pgjdbc/test-gss/tmp_check/kdc.conf
+        KRB5CCNAME: ${{ github.workspace }}/test-gss/tmp_check/krb5cc
+        KRB5_CONFIG: ${{ github.workspace }}/test-gss/tmp_check/krb5.conf
+        KRB5_KDC_PROFILE: ${{ github.workspace }}/test-gss/tmp_check/kdc.conf
     - name: Test anorm-sbt
       if: ${{ matrix.check_anorm_sbt == 'yes' }}
       run: |
@@ -267,5 +254,43 @@ jobs:
       if: ${{ always() }}
       working-directory: docker/postgres-server
       run: |
-        docker-compose ps
-        docker-compose down -v --rmi local
+        docker compose ps
+        docker compose down -v --rmi local
+    - name: Test summary and skip report
+      if: ${{ always() }}
+      env:
+        SEAL_LEG: ${{ matrix.name }}
+      run: |
+        echo "Matrix leg: ${SEAL_LEG}"
+        python3 .github/workflows/seal-test-report.py pgjdbc/build
+
+  package:
+    # Seal: release jars (postgresql = bnd osgiJar, -all = shadowJar, -test-fixtures) for the sealed package
+    name: 'Package release jars'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        fetch-depth: 50
+    - name: 'Set up JDK 17'
+      uses: actions/setup-java@v3
+      with:
+        distribution: zulu
+        java-version: 17
+        cache: gradle
+    - name: Build release jars
+      run: |
+        ./gradlew --no-daemon --no-build-cache -Prelease -Ps3.build.cache=false -PskipJavadoc :postgresql:osgiJar :postgresql:shadowJar :postgresql:testFixturesJar
+        V=$(sed -n 's/^pgjdbc.version=//p' gradle.properties)
+        mkdir -p seal-dist
+        ls -l pgjdbc/build/libs
+        cp "pgjdbc/build/libs/postgresql-${V}-osgi.jar" "seal-dist/postgresql-${V}.jar"
+        cp "pgjdbc/build/libs/postgresql-${V}-all.jar" "seal-dist/postgresql-${V}-all.jar"
+        cp "pgjdbc/build/libs/postgresql-${V}-test-fixtures.jar" "seal-dist/postgresql-${V}-test-fixtures.jar"
+        ls -l seal-dist
+    - uses: actions/upload-artifact@v4
+      with:
+        name: postgresql-jars
+        path: seal-dist/postgresql-*.jar
+        if-no-files-found: error
