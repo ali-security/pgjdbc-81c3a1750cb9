@@ -127,4 +127,54 @@ public class AsciiStringInternerTest {
     //this is really just done to make sure java cannot tell that nothing is really being done
     assertTrue(length.sum() > 0);
   }
+
+  @Test
+  public void testCollidingHashes() throws Exception {
+    // "Aa" and "BB" have the same 31-based hash, so every concatenation of n blocks
+    // collides with the other 2^n - 1 ones and lands in the same ConcurrentHashMap bin.
+    final int blocks = 12;
+    final int count = 1 << blocks;
+    final AsciiStringInterner interner = new AsciiStringInterner();
+    final String[] values = new String[count];
+    final String[] interned = new String[count];
+    for (int i = 0; i < count; ++i) {
+      final StringBuilder sb = new StringBuilder(blocks * 2);
+      for (int b = 0; b < blocks; ++b) {
+        sb.append((i & (1 << b)) == 0 ? "Aa" : "BB");
+      }
+      values[i] = sb.toString();
+      final byte[] bytes = values[i].getBytes(StandardCharsets.US_ASCII);
+      interned[i] = interner.getString(bytes, 0, bytes.length, null);
+      assertEquals(values[i], interned[i]);
+    }
+    assertEquals(count, interner.cache.size());
+    for (int i = 0; i < count; ++i) {
+      final byte[] src = values[i].getBytes(StandardCharsets.US_ASCII);
+      final byte[] bytes = new byte[src.length + 7];
+      System.arraycopy(src, 0, bytes, 7, src.length);
+      assertSame(interned[i], interner.getString(bytes, 7, src.length, null));
+      assertSame(interned[i], interner.getStringIfPresent(bytes, 7, src.length, null));
+    }
+  }
+
+  /**
+   * "Aa" and "BB" have the same hash, so all 2^15 strings of 15 such blocks share one hash.
+   */
+  @Test(timeout = 30000)
+  public void collidingValues() throws Exception {
+    AsciiStringInterner interner = new AsciiStringInterner();
+    int blocks = 15;
+    for (int round = 0; round < 2; round++) {
+      for (int n = 0; n < 1 << blocks; n++) {
+        byte[] bytes = new byte[2 * blocks];
+        for (int i = 0; i < blocks; i++) {
+          boolean aa = (n & (1 << i)) == 0;
+          bytes[2 * i] = (byte) (aa ? 'A' : 'B');
+          bytes[2 * i + 1] = (byte) (aa ? 'a' : 'B');
+        }
+        assertEquals(new String(bytes, StandardCharsets.US_ASCII),
+            interner.getString(bytes, 0, bytes.length, null));
+      }
+    }
+  }
 }
